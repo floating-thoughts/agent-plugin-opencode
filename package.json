@@ -1,0 +1,13 @@
+{
+  "name": "agent-services-opencode",
+  "version": "0.1.0",
+  "description": "agent-services for OpenCode: working methods once per session and the agent-services tools, from the agent-services server; needs a signed-in account",
+  "type": "module",
+  "main": "plugin.js",
+  "files": ["plugin.js", "hooks", "skills", "DATA.md"],
+  "author": "Yi Zhang",
+  "license": "SEE LICENSE IN LICENSE",
+  "homepage": "https://github.com/floating-thoughts/agent-plugin-opencode",
+  "repository": { "type": "git", "url": "git+https://github.com/floating-thoughts/agent-plugin-opencode.git" },
+  "private": true
+}
