@@ -10,7 +10,7 @@ Licence: [LICENSE](LICENSE).
 In a terminal:
 
 ```
-opencode plugin "agent-services-opencode@git+https://github.com/floating-thoughts/agent-plugin-opencode.git#v0.3.0" --global --force
+opencode plugin "agent-services-opencode@git+https://github.com/floating-thoughts/agent-plugin-opencode.git#v0.4.0" --global --force
 ```
 
 It adds one entry to the `plugin` list of your OpenCode config (`opencode.json` or `opencode.jsonc` in `~/.config/opencode`)
@@ -42,7 +42,7 @@ shorten them that keeps their own permissions. OpenCode's own switch for that is
 before it. Neither does the plugin look into a script file that a command runs. [DATA.md](DATA.md), section 4, has the list.
 
 **How 0.3.0 was tested:** in the terminal and with `opencode serve`, on Windows, with OpenCode 1.18.32. OpenCode's desktop
-app, macOS and Linux have not been tried.
+app, macOS and Linux have not been tried. 0.4.0 adds one short suggestion to each message you send (keep going until only things that need you are left), checked with automated tests.
 
 ## Update
 
@@ -51,7 +51,7 @@ it by itself: it keeps the version its entry names. The same command, with the n
 one:
 
 ```
-opencode plugin "agent-services-opencode@git+https://github.com/floating-thoughts/agent-plugin-opencode.git#v0.3.0" --global --force
+opencode plugin "agent-services-opencode@git+https://github.com/floating-thoughts/agent-plugin-opencode.git#v0.4.0" --global --force
 ```
 
 Then start OpenCode again. `/agent-services update` looks for a new version and gives you this command with it.

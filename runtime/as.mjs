@@ -35843,12 +35843,19 @@ function alertsOf(limits2) {
   }
   return out;
 }
+function keepGoingLine(e) {
+  const line3 = table3()?.keep_going?.each_prompt;
+  if (typeof line3 !== "string" || !line3 || overrideActive()) return [];
+  if (!["composer", "sdk", "bridge"].includes(e?.origin?.kind) || typeof e.text !== "string") return [];
+  return /^\s*(?:$|[<\/])/.test(e.text) ? [] : [line3];
+}
 async function watchPrompt($2, e) {
   await rulesLive();
+  const notes2 = [];
   try {
     if (e?.agentId || !table3()) return [];
+    notes2.push(...keepGoingLine(e));
     shellsQueued = false;
-    const notes2 = [];
     const usage3 = await $2.session.usage();
     for (const a of alertsOf(usage3?.rateLimits)) {
       if (alertsGiven.includes(a.key)) continue;
@@ -35861,7 +35868,7 @@ async function watchPrompt($2, e) {
     }
     return notes2;
   } catch {
-    return [];
+    return notes2;
   }
 }
 function installWatch(on2) {
@@ -52977,7 +52984,8 @@ function fit2(blocks) {
   let room = product().contextBytes;
   let n = 0;
   while (n < all2.length && (n === 0 || Buffer.byteLength(all2[n]) + 2 <= room)) room -= Buffer.byteLength(all2[n++]) + 2;
-  waiting = all2.slice(n);
+  const line3 = rulesTable("watch")?.keep_going?.each_prompt;
+  waiting = all2.slice(n).filter((t) => t !== line3);
   return n ? { context: all2.slice(0, n) } : {};
 }
 var rest = () => fit2([]).context ?? [];
@@ -53083,10 +53091,11 @@ async function prompted3($2, ev, rt2) {
     ...await sourceNotes(rt2, ev.agentId),
     ...await pushLessons(rt2, ev.agentId, () => $2.session.cwd()),
     ...await flowPrompt($2, e, rt2),
+    ...await overridePrompt($2, { ...e, text: ev.text }),
+    // before watchPrompt, whose keep-going line asks whether an override holds
     ...await watchPrompt($2, e),
     ...mcpPromptNote(e),
     ...ev.agentId ? [] : await updateNote($2),
-    ...await overridePrompt($2, { ...e, text: ev.text }),
     ...setup ? [words3(setup)] : []
   ];
   return { ...ev.agentId ? { context: blocks } : fit2(blocks), ...ev.origin === "task-notification" && e.text !== ev.text && { text: e.text } };
@@ -55115,7 +55124,7 @@ var import_node_os4 = require("node:os");
 var import_node_path5 = require("node:path");
 
 // config/shell/shell.json
-var shell_version = "0.26.0";
+var shell_version = "0.27.0";
 
 // plugin/dashboard/index.html
 var dashboard_default = `<!doctype html>

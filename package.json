@@ -1,6 +1,6 @@
 {
   "name": "agent-services-opencode",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "agent-services for OpenCode: working methods for the phase of your work, models for subagents, guards against leaked secrets and lost files, task records and undo; needs an agent-services account",
   "type": "module",
   "exports": {
