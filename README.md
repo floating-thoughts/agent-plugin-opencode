@@ -10,7 +10,7 @@ Licence: [LICENSE](LICENSE).
 In a terminal:
 
 ```
-opencode plugin "agent-services-opencode@git+https://github.com/floating-thoughts/agent-plugin-opencode.git#v0.2.0" --global --force
+opencode plugin "agent-services-opencode@git+https://github.com/floating-thoughts/agent-plugin-opencode.git#v0.3.0" --global --force
 ```
 
 It adds one entry to the `plugin` list of your OpenCode config (`opencode.json` or `opencode.jsonc` in `~/.config/opencode`)
@@ -26,10 +26,22 @@ What you type after `/agent-services` goes to the plugin and not to the model. Y
 
 `opencode run` shows no dialogs: sign in once in the terminal, and it uses that sign-in.
 
+**Background commands:** OpenCode has none, so the plugin adds `run_in_background` to its `bash` tool. The model gets an id and an output
+file at once, goes on working, and is told when the command ends; if the conversation is idle then, that starts a turn. Your permission
+rules for `bash` and the plugin's guards apply as to any command. All of them end, with every program they started, when the conversation or OpenCode
+closes and with `/agent-services remove`. In `opencode run`, and in the desktop app on Windows, a command is always waited for.
+
+**Savings page:** `/agent-services sharing page` writes your savings page as a file on this computer and opens it in your
+browser; `/agent-services sharing page off` deletes it.
+
+**Tool search:** ten or so of the plugin's tools are sent to the model with one line each; it looks their fields up when it needs one. That
+halves what the plugin's tools add to every request. The tools of your MCP servers are left as they are: OpenCode gives a plugin no way to
+shorten them that keeps their own permissions. OpenCode's own switch for that is `OPENCODE_EXPERIMENTAL_CODE_MODE`.
+
 **Gaps OpenCode leaves:** a command you type yourself with `!` passes no hook, so it is not guarded and nothing is backed up
 before it. Neither does the plugin look into a script file that a command runs. [DATA.md](DATA.md), section 4, has the list.
 
-**How 0.2.0 was tested:** in the terminal and with `opencode serve`, on Windows, with OpenCode 1.18.32. OpenCode's desktop
+**How 0.3.0 was tested:** in the terminal and with `opencode serve`, on Windows, with OpenCode 1.18.32. OpenCode's desktop
 app, macOS and Linux have not been tried.
 
 ## Update
@@ -39,7 +51,7 @@ it by itself: it keeps the version its entry names. The same command, with the n
 one:
 
 ```
-opencode plugin "agent-services-opencode@git+https://github.com/floating-thoughts/agent-plugin-opencode.git#v0.2.0" --global --force
+opencode plugin "agent-services-opencode@git+https://github.com/floating-thoughts/agent-plugin-opencode.git#v0.3.0" --global --force
 ```
 
 Then start OpenCode again. `/agent-services update` looks for a new version and gives you this command with it.

@@ -6,8 +6,8 @@ import { dirname as dirname3, join as join3 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // harness/opencode/adapter.ts
-import { statSync as statSync2 } from "node:fs";
-import { homedir } from "node:os";
+import { readdirSync, realpathSync, rm, statSync as statSync2 } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, isAbsolute, join, resolve as resolve2, win32 } from "node:path";
 
 // plugin/hooks/noble.js
@@ -15898,6 +15898,7 @@ ${edit.new_string}` });
 var SHORT_WAIT_MS = 1e4;
 var LIMIT = /\blimit|too many requests|too_many_requests|quota|\b429\b/i;
 var REFUSED = /^The user (?:rejected permission to use|has specified a rule which prevents you from using) this specific tool call|^The user dismissed this question/;
+var STARTED = "Command running in background with ID: ";
 var NOT_RUN = { deny: "The call did not run." };
 var STOPPED = { denied: true, isError: true, result: "Interrupted by user" };
 var failure = (error) => error.name === "MessageAbortedError" ? "aborted" : (error.data?.statusCode ? error.data.statusCode === 429 : LIMIT.test(String(error.data?.message ?? ""))) ? "rate_limit" : "error";
@@ -15912,6 +15913,8 @@ var SessionRecord = class {
   // the calls that run, by id: as the modules read them (a patch is several)
   starts = /* @__PURE__ */ new Map();
   // by task call: what its child uses instead
+  background = /* @__PURE__ */ new Map();
+  // the bash calls with run_in_background, by id
   notes = /* @__PURE__ */ new Map();
   // by message part: what a later request of the model finds at its end
   ends = /* @__PURE__ */ new Map();
@@ -15975,6 +15978,7 @@ var SessionRecord = class {
     if (!this.open.delete(id)) return;
     this.ends.set(id, { ...end, at: Date.now() });
     this.starts.delete(id);
+    this.background.delete(id);
   }
   /** How the call ended without an after hook; undefined while nothing says so. One patch that failed is one failure. */
   outcome(toolUseId) {
@@ -16002,7 +16006,7 @@ ${p.text}` : p.text };
     if (child && id && status === "running") this.childOf(child, session).call = id;
     if (status !== "error" && status !== "completed") return;
     if (id && status === "error") {
-      this.fail(id, metadata?.interrupted || /^(?:Task )?[Cc]ancelled$/.test(error) ? STOPPED : REFUSED.test(error) ? NOT_RUN : { result: error, isError: true, ...child && { agentId: child } });
+      this.fail(id, this.background.get(id)?.started ?? (metadata?.interrupted || /^(?:Task )?[Cc]ancelled$/.test(error) ? STOPPED : REFUSED.test(error) ? NOT_RUN : { result: error, isError: true, ...child && { agentId: child } }));
     }
     for (const inner of [...this.open.keys()]) if (inner.startsWith(`${ids[0]}/`)) this.fail(inner, { result: error ?? "The call failed in its script.", isError: true });
   }
@@ -16112,22 +16116,39 @@ function which(name) {
   return (process.env.PATH ?? "").split(delimiter).filter(Boolean).flatMap((d) => endings.map((e) => join(d, name + e))).find(isFile);
 }
 function gitBash() {
-  if (process.env.OPENCODE_GIT_BASH_PATH) return true;
+  if (process.env.OPENCODE_GIT_BASH_PATH) return process.env.OPENCODE_GIT_BASH_PATH;
   const git = WINDOWS && which("git");
-  return !!git && isFile(join(git, "../../bin/bash.exe"));
+  return git ? [join(git, "../../bin/bash.exe")].find(isFile) : void 0;
 }
 var nameOf = (file) => (WINDOWS ? win32.parse(windowsPath(file)).name : basename(file)).toLowerCase();
 var shells = /* @__PURE__ */ new Map();
-function shellName(config) {
+function shellPath(config) {
   const wanted = config || process.env.SHELL || "";
   const known2 = shells.get(wanted);
   if (known2) return known2;
   const name = nameOf(wanted);
   const path = windowsPath(wanted);
-  const there = wanted && !/^(?:fish|nu)$/.test(name) && (isAbsolute(path) && isFile(path) || !/[\\/]/.test(path) && which(path) || name === "bash" && gitBash());
-  const found = there ? name : !WINDOWS ? "sh" : which("pwsh") ? "pwsh" : which("powershell") ? "powershell" : gitBash() ? "bash" : "cmd";
+  const isBare = !/[\\/]/.test(path);
+  const git = WINDOWS && name === "bash" && (isBare || path.startsWith("/")) ? gitBash() : void 0;
+  const there = wanted && !/^(?:fish|nu)$/.test(name) ? git ?? (isAbsolute(path) && isFile(path) ? path : isBare ? which(path) : void 0) : void 0;
+  const found = there ?? (WINDOWS ? which("pwsh") ?? which("powershell") ?? gitBash() ?? process.env.COMSPEC ?? "cmd.exe" : process.platform === "darwin" ? "/bin/zsh" : which("bash") ?? "/bin/sh");
   shells.set(wanted, found);
   return found;
+}
+var shellName = (config) => nameOf(shellPath(config));
+var shellIn = (directory) => shellPath(configs.get(directory)?.shell);
+var TEMP = realpathSync.native(tmpdir());
+var OUTPUTS = join(TEMP, "agent-services-");
+function sweepOutputs() {
+  for (const name of readdirSync(TEMP)) {
+    const pid = /^agent-services-(\d+)-\w{6}$/.exec(name)?.[1];
+    if (!pid) continue;
+    try {
+      process.kill(Number(pid), 0);
+    } catch (e) {
+      if (e.code === "ESRCH") rm(join(TEMP, name), { recursive: true, force: true }, () => void 0);
+    }
+  }
 }
 function shellTool2(name, command, cwd) {
   if (/^(?:pwsh|powershell)$/.test(name)) return "PowerShell";
@@ -16147,14 +16168,25 @@ var agentAsks = (agent) => ({
   ...agent?.model && { model: agent.model.split("/").at(-1).replace(/[^\w.[\]:-]/g, "_").slice(0, 64) },
   ...ROUTER_EFFORTS.includes(agent?.variant) && { effort: agent.variant }
 });
+var HAS_BACKGROUND = process.argv[2] !== "run" && (!WINDOWS || "Bun" in globalThis);
+var isBackground = (a) => a.run_in_background === true && HAS_BACKGROUND;
 async function callsOf(tool, a, at, r) {
   const file = () => pathIn(at.cwd, a.filePath);
   switch (tool) {
     case "bash": {
       const cwd = a.workdir ? pathIn(at.cwd, a.workdir) : at.cwd;
       const command = String(a.command);
-      return [{ tool: shellTool2(shellName(configs.get(at.cwd)?.shell), command, cwd), command, description: a.description, timeout: a.timeout, cwd }];
+      return [{
+        tool: shellTool2(shellName(configs.get(at.cwd)?.shell), command, cwd),
+        command,
+        description: a.description,
+        timeout: a.timeout,
+        cwd,
+        ...isBackground(a) && { run_in_background: true }
+      }];
     }
+    case `${OWN}_task_stop`:
+      return [{ tool: "TaskStop", task_id: a.task_id }];
     case "edit":
       return [{ tool: "Edit", file_path: file(), old_string: a.oldString, new_string: a.newString, replace_all: a.replaceAll === true }];
     case "write":
@@ -16256,7 +16288,7 @@ async function toNeutral(hook, input, output, at) {
       const synthetic = parts.length > 0 && parts.every((p2) => p2.synthetic);
       const said = synthetic ? parts.map((p2) => p2.text).join("\n") : typed(parts);
       const report = synthetic ? reportOf(said) : void 0;
-      const prompt = { ...base(), event: "prompt", mode: r.talk(at.session).agent === "plan" ? "plan" : "default", text: report ?? said, texts: parts.map((p2) => p2.text), ...report ? { origin: "task-notification" } : synthetic ? { origin: "plugin" } : {} };
+      const prompt = { ...base(), event: "prompt", mode: r.talk(at.session).agent === "plan" ? "plan" : "default", text: report ?? said, texts: parts.map((p2) => p2.text), ...report || synthetic && said.startsWith("<task-notification>") ? { origin: "task-notification" } : synthetic ? { origin: "plugin" } : {} };
       const child = r.children.get(here2);
       if (!child || child.started) return [prompt];
       child.started = true;
@@ -16264,9 +16296,11 @@ async function toNeutral(hook, input, output, at) {
     }
     case "tool.execute.before": {
       const id = r.idOf(here2, input.callID);
+      r.background.delete(id);
       r.open.set(id, []);
       const calls2 = (await callsOf(input.tool, output.args, at, r)).map((call, i) => ({ ...call, tool_use_id: i ? `${id}#${i}` : id }));
       if (r.open.has(id)) r.open.set(id, calls2);
+      if (input.tool === "bash" && isBackground(output.args)) r.background.set(id, { args: output.args, call: calls2[0] });
       return calls2.map((call) => ({ ...call, ...base(), ...own(call, at), event: "tool_before", called: input.tool }));
     }
     case "tool.execute.after": {
@@ -16366,7 +16400,7 @@ function toOpenCode(hook, input, output, a, at) {
     }
     case "tool.execute.before": {
       const id = r.idOf(here2, input.callID);
-      if (a.deny !== void 0) return void r.open.delete(id);
+      if (a.deny !== void 0) return void (r.open.delete(id), r.background.delete(id));
       const [call] = r.open.get(id) ?? [];
       if (call?.tool === "SendMessage") r.talk(call.to).sentOn = true;
       if (!a.start) return;
@@ -16407,6 +16441,14 @@ ${note}`;
   }
 }
 var textsOf = (parts) => parts.flatMap((p) => p.type === "text" ? [[p, "text"]] : p.type === "tool" ? [[p.state, "output"], [p.state, "error"], [p.state.metadata, "output"]] : []).filter(([o, k]) => typeof o?.[k] === "string");
+function startsAsResults(parts) {
+  const starts = parts.filter((p) => p.type === "tool" && p.state.status === "error" && p.state.error.startsWith(STARTED));
+  for (const p of starts) {
+    const { input, error, time } = p.state;
+    p.state = { status: "completed", input, output: error, title: input.description ?? input.command, metadata: { output: error, exit: 0, truncated: false }, time };
+  }
+  return starts;
+}
 
 // harness/opencode/guard.ts
 import { appendFileSync, existsSync as existsSync2, statSync as statSync3 } from "node:fs";
@@ -16466,7 +16508,7 @@ async function enter(name, session, work) {
   } catch (e) {
     if (e instanceof Refusal) throw e;
     log(name, session, e);
-    if (name === "tool.execute.before") throw new Refusal(CHECK_FAILED);
+    if (name === "tool.execute.before" || name === "shell.env") throw new Refusal(CHECK_FAILED);
   }
 }
 function surroundings(session) {
@@ -16618,6 +16660,7 @@ function configure(cfg, skills) {
   const own2 = typeof cfg.permission === "string" ? { "*": cfg.permission } : cfg.permission;
   const outside = own2?.external_directory;
   const ours = Object.fromEntries(["agent-reports", "methods", "kits"].map((folder) => [`${dataDirOf("opencode")}/${folder}/*`, "allow"]));
+  ours[`${OUTPUTS.replace(/\\/g, "/")}*/*`] = "allow";
   cfg.permission = { ...own2, external_directory: { ...ours, ...typeof outside === "string" ? { "*": outside } : outside } };
   cfg.agent = { ...cfg.agent, [NAME2]: { mode: "primary", hidden: true, description: "Answers one short question of the agent-services plugin.", prompt: "Answer with exactly what is asked for." } };
 }
@@ -16729,17 +16772,56 @@ function surface({ sdk, directory, call, instanceOf, toast, config, isBusy }) {
     end: bus.end
   };
 }
+var CORE = ["task_state", "checkpoint", "task_output", "task_stop"];
+var SEARCH = {
+  name: "tool_search",
+  description: `Gives the full description and the fields of the ${NAME2} tools marked "deferred". Look one up here before you first call it.`,
+  inputSchema: { type: "object", additionalProperties: false, required: ["query"], properties: { query: { type: "string", description: "Tool names separated by commas, or words to look for" } } }
+};
+var fully = ({ name, description, inputSchema }) => JSON.stringify({ name: `${NAME2}_${name}`, description, parameters: inputSchema });
+var gist = (text) => text.replace(/ ?\([^()]*\)/g, "").split(/[.:;](?: |$)/)[0];
+function search(specs, query) {
+  const words2 = query.toLowerCase().split(/[\s,]+/).map((w) => w.replace(`${NAME2}_`, "")).filter(Boolean);
+  const named = specs.filter((s) => words2.includes(s.name));
+  const found = named.length ? named : specs.filter((s) => words2.some((w) => `${s.name} ${s.description}`.toLowerCase().includes(w)));
+  return found.length ? found.map(fully).join("\n") : `No tool fits. There are:
+${specs.map((s) => `${NAME2}_${s.name}: ${gist(s.description)}`).join("\n")}`;
+}
+function wrong(args, { properties, required = [] }) {
+  const missing = required.find((k) => args[k] === void 0);
+  if (missing) return `the field "${missing}" is missing`;
+  const bad = Object.keys(args).find((k) => !properties[k] || properties[k].enum && !properties[k].enum.includes(args[k]) || typeof properties[k].type === "string" && properties[k].type.replace("integer", "number") !== (Array.isArray(args[k]) ? "array" : typeof args[k]));
+  return bad && `the field "${bad}" does not fit`;
+}
+var BASH = { type: "object", required: ["command"], properties: {
+  command: { type: "string", description: "The command to execute" },
+  timeout: { type: "integer", exclusiveMinimum: 0, description: "Optional timeout in milliseconds" },
+  workdir: { type: "string", description: "The working directory to run the command in. Defaults to the current directory. Use this instead of 'cd' commands." },
+  run_in_background: { type: "boolean", description: "Set to true to run this command in the background: one that may take more than a minute, or a server. You get an id and an output file at once, it has no time limit, and you are notified when it completes." },
+  description: { type: "string", description: "With run_in_background: what the command does, in 5-10 words" }
+} };
 function nativeTools(specs, run) {
-  const byId = new Map(specs.map((spec) => [`${NAME2}_${spec.name}`, spec]));
+  const deferred = specs.filter((s) => !CORE.includes(s.name));
+  const byId = new Map([...specs, SEARCH].map((spec) => [`${NAME2}_${spec.name}`, spec]));
+  async function execute(spec, args, session) {
+    if (spec === SEARCH) return search(deferred, String(args.query));
+    const why = deferred.includes(spec) && wrong(args, spec.inputSchema);
+    return why ? `Nothing ran: ${why}. The tool is:
+${fully(spec)}` : run(spec.name, args, session);
+  }
   return {
-    tool: Object.fromEntries([...byId].map(([id, { name, description, inputSchema }]) => [id, {
-      description,
-      args: inputSchema.properties,
-      execute: (args, { sessionID }) => run(name, args, sessionID)
+    tool: Object.fromEntries([...byId].map(([id, spec]) => [id, {
+      description: spec.description,
+      args: spec.inputSchema.properties,
+      execute: (args, { sessionID }) => execute(spec, args, sessionID)
     }])),
     async definition({ toolID }, output) {
       const spec = byId.get(toolID);
-      if (spec) output.jsonSchema = spec.inputSchema;
+      if (toolID === "bash" && HAS_BACKGROUND) output.jsonSchema = BASH;
+      if (!spec) return;
+      const isDeferred = deferred.includes(spec);
+      output.jsonSchema = isDeferred ? { type: "object", properties: {} } : spec.inputSchema;
+      if (isDeferred) output.description = `${gist(spec.description)} (deferred: ${NAME2}_tool_search)`;
     }
   };
 }
@@ -16790,6 +16872,7 @@ function closeIdle() {
 }
 async function server({ client: sdk, directory }) {
   listen();
+  void enter("sweep", "", sweepOutputs);
   closeIdle();
   const folder = {};
   async function call(name, args) {
@@ -16885,8 +16968,17 @@ async function server({ client: sdk, directory }) {
     }
     toOpenCode(name, input, output, answer, at);
     const why = answer.deny ?? answer.block;
-    if (name === "experimental.chat.messages.transform") await mask((await sessionOf(at.session)).instance, textsOf(output.messages.flatMap((m) => m.parts)));
-    if (name === "experimental.text.complete") await mask((await sessionOf(at.session)).instance, [[output, "text"]]);
+    if (name === "experimental.chat.messages.transform") {
+      const parts = output.messages.flatMap((m) => m.parts);
+      startsAsResults(parts);
+      await mask((await sessionOf(at.session)).instance, textsOf(parts));
+    }
+    if (name === "experimental.text.complete") {
+      const { instance } = await sessionOf(at.session);
+      await mask(instance, [[output, "text"]]);
+      const open = at.agentId && instance.waitsFor(at.agentId);
+      if (open) await prompt(at.agentId, open, "stop");
+    }
     if (why === void 0) return;
     if (name === "chat.message") toast(why, at.session);
     throw new Refusal(why);
@@ -16901,9 +16993,17 @@ async function server({ client: sdk, directory }) {
   }
   async function maskStored({ instance }, stored) {
     const part = structuredClone(stored);
-    if (!await mask(instance, textsOf([part]))) return;
+    if (await mask(instance, textsOf([part]))) await store(part);
+  }
+  async function store(part) {
     const { error } = await sdk._client.patch({ url: `/session/${part.sessionID}/message/${part.messageID}/part/${part.id}`, body: part, headers: { "content-type": "application/json" } });
     if (error) throw Object.assign(new Error("part.update failed"), { cause: error });
+  }
+  async function onShell({ cwd, sessionID: id, callID }, { env }) {
+    const at = callID && placeOf(id);
+    const call2 = at && recordOf(at.session).idOf(id, callID);
+    if (!call2 || !recordOf(at.session).background.has(call2)) return;
+    throw new Refusal((await sessionOf(at.session)).instance.background(call2, { agent: at.agentId, cwd, shell: shellIn(at.cwd), env }));
   }
   const hook = (name) => (input, output) => {
     const id = input.sessionID ?? output.messages?.[0]?.info.sessionID;
@@ -16923,9 +17023,10 @@ async function server({ client: sdk, directory }) {
     const s = sessions.get(at.session);
     const limit = recordOf(at.session).newLimit();
     if (s && limit) {
-      const a = await s.ready.then(() => s.instance.limited(limit));
-      if (a.notice) toast(a.notice, at.session);
+      const { context = [] } = await s.ready.then(() => s.instance.limited(limit));
+      owe(s, placeOf(at.session), context);
     }
+    if (part?.type === "tool") for (const p of startsAsResults([structuredClone(part)])) void enter("start", at.session, () => store(p));
     if (s && part?.type === "tool" && part.state.status === "completed") void enter("mask", at.session, () => s.ready.then(() => maskStored(s, part)));
     const work = async (after) => {
       const [list] = await Promise.all([events, s?.ready, after]);
@@ -16954,6 +17055,7 @@ async function server({ client: sdk, directory }) {
   return {
     ...Object.fromEntries(HOOKS.map((name) => [name, hook(name)])),
     tool,
+    "shell.env": (input, output) => enter("shell.env", input.sessionID ?? "", () => onShell(input, output)),
     "tool.definition": (input, output) => enter("tool.definition", "", () => definition(input, output)),
     "command.execute.before": (input) => input.command === "agent-services" ? enter("command", input.sessionID, () => user.command(input)).then(user.unanswered) : Promise.resolve(),
     config: (cfg) => enter("config", "", () => {

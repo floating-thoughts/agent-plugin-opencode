@@ -153,19 +153,26 @@ None of this is sent, except as listed in sections 1 and 7.
 | `~/.agent-services/opencode/kits/<key>/<version>/` | the files of a toolbox pack, saved only when the model calls `toolbox` with `files` true, each checked against its SHA-256. The plugin never runs them |
 | `~/.agent-services/backups/` | shared with the plugins of the other tools, also while signed out: a copy of what a shell command is about to delete or overwrite, with its path, time, size and file count in `index.json`. On another Windows drive the copy can go in `<drive>:/.agent-services-backups/`. Copies of unchanged git-tracked files expire after 5 days; other copies stay until removed with the undo tool. A path over 1 GB, and a copy that is not finished in about 8 seconds, makes the plugin refuse the command once; sent again unchanged within ten minutes, it runs without a copy. Only an overwrite of 1 MB or less runs at once, with a note that no copy was made |
 | `~/.agent-services/opencode/agent-reports/<session>/` | the whole text of a subagent's report that was too long for the conversation, with secrets in a known format masked |
+| `~/.agent-services/opencode/savings.html` | the savings page: savings, counts, plan and service state, no text of your work. Written and opened only when you ask (`/agent-services sharing page`); it loads nothing from the network. Writing it can fetch your current savings figures from the service. `/agent-services sharing page off` or `remove` deletes it |
 | `.agent/` in a project | the plugin's records: tasks, background jobs, test runs, refusals (hashed, without the command), `handover.md` (rewritten at every turn end and before a compaction), `lessons.md`, `pending.md`, reports and delivery drafts |
 | `agent-state.md` and the decisions file in a project | the plan and the decisions, read; written only by the `task_state` tool |
 | `refs/agent-services/snap/<id>` in a project's git repository | snapshots of the working tree, labelled by the prompt's first 60 characters with secrets masked; the newest 50 are kept; a normal push does not send them |
 | a named pipe, or a socket in the temporary folder, named after the session id | while a conversation is open: it tells the plugin's other conversations that this one still runs; no network |
 | `~/.agent-services/opencode/errors.log` | errors of the plugin itself, one line each: the time, the hook, the session id, the kind of error and the places in the plugin's own files; never its message, a command, a file or a prompt. It stops at 1 MB. Nothing is written before that folder exists |
 | `~/.cache/opencode/agent-services-tui/<version>/` | a copy of the plugin's two source files for the terminal, `tui.tsx` and `bus.ts`: OpenCode cannot load them from its folder of packages. No data |
+| `agent-services-<process>-<random>/<id>.output` in your temporary folder | the output of each command the model runs in the background, as the command printed it, at most 16 MB: **a password or key in it is not masked in this file**. The folder is made for your user alone and deleted when the conversation or OpenCode closes and by `/agent-services remove`; what a crash leaves is deleted when OpenCode starts next |
+
+What the model gets of such an output is masked like any tool result while you are signed in, whichever tool reads it. A background command and
+every program it starts, also one it leaves running when it is over, end with the conversation, with OpenCode (a crash included) and with
+`remove`. Not ended: a program that detaches itself on purpose, such as a service, a scheduled task or one started with `setsid`.
 
 The working methods, the rule tables and the toolbox index are held in memory for the session and reach the model as text added to a
 message or a tool result; OpenCode then keeps them in its own database like every other message. A file with them is written only at
 `methods on`.
 
 The command `/agent-services`, the plugin's skill and a hidden agent for the small-model question are added to OpenCode's settings in memory only,
-and one permission: the model may open files in three of the plugin's folders, `agent-reports`, `methods` and `kits`, without a question to you; for
+and one permission: the model may open files in three of the plugin's folders, `agent-reports`, `methods` and `kits`, and the output files of
+background commands, without a question to you; for
 every other file of the plugin's OpenCode asks you, as for any file outside the project. What your own config says of files outside the project
 (`external_directory`) goes before it. The
 plugin changes no file of OpenCode's; `opencode plugin` writes the two entries that load it.
