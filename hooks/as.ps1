@@ -1,11 +1,15 @@
 # agent-services hook script for Windows PowerShell 5.1 (Antigravity, Cursor, OpenCode). Same behaviour as as.sh.
 #   as.ps1 <harness> <event>         hook mode: prints the server's answer or the neutral answer, always exit 0
+#                                    (cursor beforeShellExecution, antigravity PreToolUse: the local secret screen)
 #   as.ps1 mcp <harness>             stdio MCP bridge to POST /mcp
 #   as.ps1 login|logout|status <harness>
 # The access token goes only into the Authorization header of an in-process request: never on a command line, in a
 # URL, in output or in a log. The base URL is a constant on purpose (no environment or argument override).
 # Keep this file ASCII-only: Windows PowerShell 5.1 reads a UTF-8 file without BOM as the ANSI code page.
 
+# Hook mode: the budget clock starts on this script's first line, not at the process start: a cold PowerShell start
+# (2 to 7 s on Windows) would otherwise use up the budget before the first request.
+$script:T0 = [DateTime]::UtcNow
 if ([Environment]::OSVersion.Platform -ne 'Win32NT') { exit 1 }
 $ErrorActionPreference = 'Stop'
 
@@ -18,7 +22,11 @@ $STDIN_CAP = 1048576
 $BODY_CAP = 65536
 $MCP_CAP = 4194304
 $HOOK_MS = 3000
-$HOOK_BUDGET_MS = 4000   # hook mode: every request starts and ends within this time from process start (hooks.json: 5 s; OpenCode: 7 s of 8)
+$HOOK_BUDGET_MS = 4000   # hook mode: every request starts and ends within this time from the first line (OpenCode: 7000)
+# the harness's own kill limit per harness, counted from the process start (hooks.json "timeout": 15 s; OpenCode:
+# SCRIPT_MS in plugin.js, 12 s); the deadline stays HARNESS_MARGIN_MS before it, so the answer is printed in time
+$HARNESS_MS = @{ 'antigravity' = 15000; 'cursor' = 15000; 'opencode' = 12000 }
+$HARNESS_MARGIN_MS = 1000
 $script:Deadline = $null  # hook mode: the UTC time after which nothing more is sent
 $MCP_MS = 30000
 $LOCK_STALE = 10
@@ -526,11 +534,12 @@ function Add-McpHint([string]$h, [string]$line) {
 # Sets $script:Answer (byte[]) when there is something other than the neutral answer to print.
 $script:Answer = $null
 function Invoke-Hook([string]$h, [string]$e) {
-    $now = [DateTime]::UtcNow
     $budget = $HOOK_BUDGET_MS; if ($h -eq 'opencode') { $budget = 7000 }
-    $script:Deadline = $now.AddMilliseconds($budget)
+    $script:Deadline = $script:T0.AddMilliseconds($budget)
+    # a start so slow that the budget would end past the harness's own limit: end before that limit instead
+    $limit = 15000; if ($HARNESS_MS.ContainsKey($h)) { $limit = $HARNESS_MS[$h] }
     try {
-        $t = [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().AddMilliseconds($budget)
+        $t = [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().AddMilliseconds($limit - $HARNESS_MARGIN_MS)
         if ($t -lt $script:Deadline) { $script:Deadline = $t }
     } catch { }
     try {
@@ -691,6 +700,102 @@ if ($mode -ceq 'mcp' -or $mode -ceq 'login' -or $mode -ceq 'logout' -or $mode -c
         }
     } catch { exit 1 }
     exit 1
+}
+
+# ---- the secret screen: Cursor beforeShellExecution, Antigravity PreToolUse (run_command) ----
+# envguard.cjs beside this script (generated from the Claude Code plugin's screen) runs under node.exe from PATH with
+# the harness payload on stdin and prints {"deny": text or null}. Local only: no server call. Both harnesses run the
+# command when a hook fails or times out, so this script fails closed itself: node missing, failing, past its limit or
+# printing anything else, an unreadable payload or any error here is a deny with a note. Cursor's allow is {}, which
+# leaves Cursor's own approval in place; Antigravity's allow is empty output ({} would be a deny there).
+$SCREEN_FAILED = 'agent-services note: the safety check could not process this command, so it was not run. Split it ' +
+    'into shorter, simpler commands and run them one at a time; write long file contents with the file writing tool ' +
+    'instead of a large heredoc. If the machine was busy, running the same command again may pass.'
+$SCREEN_NO_NODE = 'agent-services note: the safety check needs Node.js 18 or later on PATH to screen shell commands, ' +
+    'so this command was not run. Ask the user to install Node.js (https://nodejs.org) or to disable the ' +
+    'agent-services plugin.'
+$SCREEN_MS = 5000
+
+function Test-ScreenEvent([string]$h, [string]$e) {
+    return (($h -ceq 'cursor' -and $e -ceq 'beforeShellExecution') -or ($h -ceq 'antigravity' -and $e -ceq 'PreToolUse'))
+}
+
+function Get-JsonString([string]$s) {
+    $b = New-Object Text.StringBuilder
+    [void]$b.Append('"')
+    foreach ($c in $s.ToCharArray()) {
+        $n = [int]$c
+        if ($c -eq '"') { [void]$b.Append('\"') }
+        elseif ($c -eq '\') { [void]$b.Append('\\') }
+        elseif ($n -lt 32 -or $n -gt 126) { [void]$b.Append('\u' + $n.ToString('x4')) }
+        else { [void]$b.Append($c) }
+    }
+    [void]$b.Append('"')
+    return $b.ToString()
+}
+
+function Get-ScreenDeny([string]$h, [string]$text) {
+    $t = Get-JsonString $text
+    if ($h -ceq 'antigravity') { return '{"decision":"deny","reason":' + $t + '}' }
+    return '{"permission":"deny","user_message":' + $t + ',"agent_message":' + $t + '}'
+}
+
+function Get-ScreenAllow([string]$h) {
+    if ($h -ceq 'antigravity') { return '' }
+    return '{}'
+}
+
+function Invoke-Screen([string]$h) {
+    $text = Read-Payload
+    if ($null -eq $text) { return (Get-ScreenDeny $h $SCREEN_FAILED) }
+    if ($h -ceq 'antigravity') {
+        # a payload without the word run_command cannot be a run_command call (as.sh does the same); otherwise only
+        # the tool name decides (lastUserInput is in every payload), and a payload that does not parse is refused
+        if (-not $text.Contains('run_command')) { return (Get-ScreenAllow $h) }
+        $o = $text | ConvertFrom-Json
+        if ([string](Get-Prop (Get-Prop $o 'toolCall') 'name') -cne 'run_command') { return (Get-ScreenAllow $h) }
+    }
+    $node = $null
+    foreach ($d in $env:Path.Split(';')) {
+        if ($d -match '^[A-Za-z]:[\\/]' -and [IO.File]::Exists("$d\node.exe")) { $node = "$d\node.exe"; break }
+    }
+    if (-not $node) { return (Get-ScreenDeny $h $SCREEN_NO_NODE) }
+    $info = New-Object Diagnostics.ProcessStartInfo $node
+    $info.Arguments = '"' + (Join-Path $PSScriptRoot 'envguard.cjs') + '" ' + $h
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = New-Object Text.UTF8Encoding $false
+    $p = [Diagnostics.Process]::Start($info)
+    try {
+        $out = $p.StandardOutput.ReadToEndAsync()
+        $null = $p.StandardError.ReadToEndAsync()
+        $bytes = [Text.Encoding]::UTF8.GetBytes($text)
+        $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+        $p.StandardInput.Close()
+        if (-not $p.WaitForExit($SCREEN_MS)) { try { $p.Kill() } catch { }; return (Get-ScreenDeny $h $SCREEN_FAILED) }
+        $p.WaitForExit()
+        if ($p.ExitCode -ne 0) { return (Get-ScreenDeny $h $SCREEN_FAILED) }
+        $raw = $out.Result.Trim()
+        if ($raw -ceq '{"deny":null}') { return (Get-ScreenAllow $h) }
+        if (-not $raw.StartsWith('{"deny":"', [StringComparison]::Ordinal)) { return (Get-ScreenDeny $h $SCREEN_FAILED) }
+        $deny = Get-Prop ($raw | ConvertFrom-Json) 'deny'
+        if ($deny -is [string] -and $deny) { return (Get-ScreenDeny $h $deny) }
+        return (Get-ScreenDeny $h $SCREEN_FAILED)
+    } finally { $p.Dispose() }
+}
+
+if (Test-ScreenEvent $mode $arg1) {
+    try { $screen = Invoke-Screen $mode } catch { $screen = Get-ScreenDeny $mode $SCREEN_FAILED }
+    if ($screen) {
+        $b = [Text.Encoding]::UTF8.GetBytes($screen)
+        $so = [Console]::OpenStandardOutput()
+        $so.Write($b, 0, $b.Length)
+        $so.Flush()
+    }
+    exit 0
 }
 
 $mcpHint = ''

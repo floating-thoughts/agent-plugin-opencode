@@ -1,6 +1,6 @@
 {
   "name": "agent-services-opencode",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "agent-services for OpenCode: working methods once per session and the agent-services tools, from the agent-services server; needs a signed-in account",
   "type": "module",
   "main": "plugin.js",

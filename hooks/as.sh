@@ -1,11 +1,15 @@
 #!/bin/sh
 # agent-services hook script for POSIX sh + curl (Antigravity, Cursor, OpenCode). Same behaviour as as.ps1.
 #   as.sh <harness> <event> [user]  hook mode: prints the server's answer or the neutral answer, always exit 0
+#                                   (cursor beforeShellExecution, antigravity PreToolUse: the local secret screen)
 #                                   (`user`: run from Cursor's user-level ~/.cursor/hooks.json)
 #   as.sh mcp <harness>             stdio MCP bridge to POST /mcp
 #   as.sh login|logout|status <harness>
 # Tokens reach curl only through its standard input (curl -K -, written by the printf builtin): never on a command
 # line, in a URL, in output or in a log. The base URL is a constant on purpose (no environment or argument override).
+# Hook mode: the budget clock starts on this script's first line (bash 5: EPOCHREALTIME, read without a fork), not at
+# the harness's process start, so a slow shell start does not use up the budget before the first request.
+AS_T0=${EPOCHREALTIME:-}
 set -u
 umask 077
 LC_ALL=C
@@ -16,7 +20,7 @@ STDIN_CAP=1048576
 BODY_CAP=65536
 MCP_CAP=4194304
 HOOK_S=3
-HOOK_BUDGET_MS=4000   # hook mode: every request starts and ends within this time from the start (hooks.json: 5 s; OpenCode: 7 s of 8)
+HOOK_BUDGET_MS=4000   # hook mode: every request starts and ends within this time from the first line (hooks.json: 15 s; OpenCode: 7 s of 12)
 HOOK_END=0            # hook mode: the millisecond clock value after which nothing more is sent (0: no deadline)
 MCP_S=30
 LOCK_STALE=10
@@ -43,14 +47,16 @@ is_start_event() {
   return 1
 }
 
-client_of() {
+# client_set <harness>: sets CLIENT without a fork; client_of prints it
+client_set() {
   case "$1" in
-    antigravity) printf 'agent-services-agy' ;;
-    cursor) printf 'agent-services-cursor' ;;
-    opencode) printf 'agent-services-opencode' ;;
+    antigravity) CLIENT='agent-services-agy' ;;
+    cursor) CLIENT='agent-services-cursor' ;;
+    opencode) CLIENT='agent-services-opencode' ;;
     *) return 1 ;;
   esac
 }
+client_of() { client_set "$1" || return 1; printf '%s' "$CLIENT"; }
 
 is_token() { case "$1" in ''|*[!0-9A-Za-z._~-]*) return 1 ;; esac; [ "${#1}" -le 512 ]; }
 is_value() { case "$1" in ''|*[!0-9A-Za-z._:-]*) return 1 ;; esac; [ "${#1}" -le 128 ]; }
@@ -91,9 +97,17 @@ store_put() { cat > "$DIR/$1.$$.tmp" && chmod 600 "$DIR/$1.$$.tmp" && mv -f "$DI
 
 G_ACCESS=''; G_REFRESH=''; G_EXPIRES=0
 load_grant() {
-  G_ACCESS=$(store_get grant access) || G_ACCESS=''
-  G_REFRESH=$(store_get grant refresh) || G_REFRESH=''
-  G_EXPIRES=$(store_get grant expires) || G_EXPIRES=0
+  # one pass over the file, without a fork; the first line of each key wins (as store_get)
+  G_ACCESS=''; G_REFRESH=''; G_EXPIRES=0; lg_a=0; lg_r=0; lg_e=0
+  if [ -f "$DIR/grant" ]; then
+    while IFS='=' read -r k v || [ -n "$k" ]; do
+      case "$k" in
+        access) [ "$lg_a" = 1 ] || { G_ACCESS=$v; lg_a=1; } ;;
+        refresh) [ "$lg_r" = 1 ] || { G_REFRESH=$v; lg_r=1; } ;;
+        expires) [ "$lg_e" = 1 ] || { G_EXPIRES=$v; lg_e=1; } ;;
+      esac
+    done < "$DIR/grant"
+  fi
   is_int "$G_EXPIRES" || G_EXPIRES=0
   is_token "$G_ACCESS" && is_token "$G_REFRESH" && return 0
   G_ACCESS=''; G_REFRESH=''; G_EXPIRES=0
@@ -109,12 +123,12 @@ STATUS=000
 request_() {
   STATUS=000
   mk_tmp || return 1
-  secs=$(budget_s "$2") || return 1
-  rm -f "$TMP/body"
-  STATUS=$(printf '%s\n' "$5" | curl -q -sS -X POST --max-time "$secs" --max-filesize "$3" -H "Content-Type: $4" \
+  budget_set "$2" || return 1
+  : > "$TMP/body"
+  STATUS=$(printf '%s\n' "$5" | curl -q -sS -X POST --max-time "$SECS" --max-filesize "$3" -H "Content-Type: $4" \
     -o "$TMP/body" -w '%{http_code}' -K - "$BASE$1" 2>/dev/null) || STATUS=000
   [ -f "$TMP/body" ] || : > "$TMP/body"
-  size=$(wc -c < "$TMP/body" | tr -d ' ')
+  size=$(($(wc -c < "$TMP/body")))
   [ "$size" -le "$3" ] || STATUS=000
   case "$STATUS" in [0-9][0-9][0-9]) ;; *) STATUS=000 ;; esac
 }
@@ -122,9 +136,11 @@ request_() {
 # form_post <path> <form data of token-safe values>
 form_post() { request_ "$1" "$HOOK_S" "$BODY_CAP" 'application/x-www-form-urlencoded' "data = \"$2\""; }
 
-# json_post <path> <seconds> <cap> <access token> <file with the JSON body>
+# json_post <path> <seconds> <cap> <access token> <file with the JSON body>; REQ_ESC, when set, is that body already
+# escaped for the curl config (hook mode builds it so, which saves a sed and a tr per request)
+REQ_ESC=''
 json_post() {
-  esc=$(sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' "$5" | tr -d '\r\n')
+  if [ -n "$REQ_ESC" ]; then esc=$REQ_ESC; else esc=$(sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' "$5" | tr -d '\r\n'); fi
   request_ "$1" "$2" "$3" 'application/json' "header = \"Authorization: Bearer $4\"
 data-binary = \"$esc\""
 }
@@ -165,31 +181,58 @@ read_answer() {
   done < "$TMP/fields"
 }
 
-now_s() { date +%s; }
-
-# Millisecond clock: GNU date, else perl (macOS), else whole seconds. pick_clock sets MS_CMD once.
-MS_CMD=s
-pick_clock() {
-  case "$(date +%s%N 2>/dev/null)" in ''|*[!0-9]*) ;; *) MS_CMD=date; return ;; esac
-  case "$(perl -MTime::HiRes=time -e 'printf("%d", time()*1000)' 2>/dev/null)" in ''|*[!0-9]*) MS_CMD=s ;; *) MS_CMD=perl ;; esac
+# Clocks without a fork where the shell has one (bash 5: EPOCHREALTIME); else date for seconds, and GNU date, perl
+# (macOS) or whole seconds for milliseconds. clock_s sets NOW_S and clock_ms sets NOW; now_s and now_ms print them.
+clock_s() {
+  case "${EPOCHREALTIME:-}" in [0-9]*[.,][0-9]*) NOW_S=${EPOCHREALTIME%%[.,]*} ;; *) NOW_S=$(date +%s) ;; esac
 }
-now_ms() {
+now_s() { clock_s; printf '%s' "$NOW_S"; }
+
+# ms_of <EPOCHREALTIME value>: sets NOW to it in milliseconds (the decimal mark is the locale's: . or ,)
+ms_of() { NOW=${1#*[.,]}000; NOW=${1%%[.,]*}${NOW%"${NOW#???}"}; }
+
+# pick_clock sets MS_CMD once, and START_MS: the clock at the first line where the shell has a clock without a fork
+# (AS_T0), else now.
+MS_CMD=s
+START_MS=0
+pick_clock() {
+  case "${EPOCHREALTIME:-}" in
+    [0-9]*[.,][0-9]*)
+      MS_CMD=bash
+      case "$AS_T0" in [0-9]*[.,][0-9]*) ms_of "$AS_T0" ;; *) ms_of "$EPOCHREALTIME" ;; esac
+      START_MS=$NOW
+      return ;;
+  esac
+  t=$(date +%s%N 2>/dev/null)
+  case "$t" in ''|*[!0-9]*) ;; *) MS_CMD=date; START_MS=${t%??????}; return ;; esac
+  t=$(perl -MTime::HiRes=time -e 'printf("%d", time()*1000)' 2>/dev/null)
+  case "$t" in ''|*[!0-9]*) MS_CMD=s; clock_s; START_MS=${NOW_S}000 ;; *) MS_CMD=perl; START_MS=$t ;; esac
+}
+clock_ms() {
   case "$MS_CMD" in
-    date) t=$(date +%s%N); printf '%s' "${t%??????}" ;;
-    perl) perl -MTime::HiRes=time -e 'printf("%d", time()*1000)' ;;
-    *) printf '%s000' "$(now_s)" ;;
+    bash) ms_of "$EPOCHREALTIME" ;;
+    date) t=$(date +%s%N); NOW=${t%??????} ;;
+    perl) NOW=$(perl -MTime::HiRes=time -e 'printf("%d", time()*1000)') ;;
+    *) clock_s; NOW=${NOW_S}000 ;;
   esac
 }
+now_ms() { clock_ms; printf '%s' "$NOW"; }
 
-# budget_s <seconds>: the request timeout to use; in hook mode capped by the time left before HOOK_END, and a
-# failure (send nothing) when less than 100 ms is left. Prints seconds with milliseconds for curl --max-time.
-budget_s() {
-  [ "$HOOK_END" -gt 0 ] || { printf '%s' "$1"; return 0; }
-  left=$((HOOK_END - $(now_ms)))
+# budget_set <seconds>: sets SECS to the request timeout to use; in hook mode capped by the time left before
+# HOOK_END, and a failure (send nothing) when less than 100 ms is left. Seconds with milliseconds for curl --max-time.
+# budget_s prints it.
+budget_set() {
+  SECS=$1
+  [ "$HOOK_END" -gt 0 ] || return 0
+  clock_ms
+  left=$((HOOK_END - NOW))
   [ "$left" -ge 100 ] || return 1
-  [ "$left" -lt $(($1 * 1000)) ] || { printf '%s' "$1"; return 0; }
-  printf '%d.%03d' $((left / 1000)) $((left % 1000))
+  [ "$left" -lt $(($1 * 1000)) ] || return 0
+  bs_ms=$((left % 1000))
+  case "$bs_ms" in ?) bs_ms=00$bs_ms ;; ??) bs_ms=0$bs_ms ;; esac
+  SECS=$((left / 1000)).$bs_ms
 }
+budget_s() { budget_set "$1" || return 1; printf '%s' "$SECS"; }
 
 # ---- refresh under a lock directory (mkdir is atomic; stale after LOCK_STALE seconds) ----
 
@@ -204,7 +247,7 @@ lock_age() {
   # between mkdir and the stamp) from the directory's own modification time
   t=$(cat "$DIR/grant.lock/t" 2>/dev/null) || t=''
   is_int "$t" || t=$(mtime_s "$DIR/grant.lock") || { printf '0'; return; }
-  printf '%s' $(( $(now_s) - t ))
+  clock_s; printf '%s' $((NOW_S - t))
 }
 
 refresh_grant() {
@@ -212,16 +255,16 @@ refresh_grant() {
   tries=0
   while ! mkdir "$DIR/grant.lock" 2>/dev/null; do
     if [ -d "$DIR/grant.lock" ] && [ "$(lock_age)" -gt "$LOCK_STALE" ]; then rm -rf "$DIR/grant.lock"; continue; fi
-    if load_grant && [ "$G_ACCESS" != "$old" ] && [ "$G_EXPIRES" -gt "$(now_s)" ]; then return 0; fi
+    if load_grant && [ "$G_ACCESS" != "$old" ] && clock_s && [ "$G_EXPIRES" -gt "$NOW_S" ]; then return 0; fi
     tries=$((tries + 1))
     [ "$tries" -lt 30 ] || return 1
-    budget_s 1 > /dev/null || return 1
+    budget_set 1 || return 1
     sleep 0.1 2>/dev/null || sleep 1
   done
-  now_s > "$DIR/grant.lock/t"
+  clock_s; printf '%s\n' "$NOW_S" > "$DIR/grant.lock/t"
   rc=1
   if load_grant; then
-    if [ "$G_ACCESS" != "$old" ] && [ "$G_EXPIRES" -gt "$(now_s)" ]; then
+    if [ "$G_ACCESS" != "$old" ] && clock_s && [ "$G_EXPIRES" -gt "$NOW_S" ]; then
       rc=0
     else
       form_post /oauth/token "grant_type=refresh_token&refresh_token=$G_REFRESH&client_id=$CLIENT"
@@ -229,7 +272,8 @@ refresh_grant() {
       if [ "$STATUS" = 200 ] && is_token "$A_access_token"; then
         is_token "$A_refresh_token" || A_refresh_token=$G_REFRESH
         is_int "$A_expires_in" || A_expires_in=3600
-        save_grant "$A_access_token" "$A_refresh_token" $(( $(now_s) + A_expires_in - 30 )) && load_grant && rc=0
+        clock_s
+        save_grant "$A_access_token" "$A_refresh_token" $((NOW_S + A_expires_in - 30)) && load_grant && rc=0
       elif [ "$STATUS" = 400 ] && [ "$A_error" = invalid_grant ]; then
         rm -f "$DIR/grant"
       fi
@@ -242,7 +286,7 @@ refresh_grant() {
 
 fresh_grant() {
   load_grant || return 1
-  [ "$G_EXPIRES" -le "$(now_s)" ] || return 0
+  clock_s; [ "$G_EXPIRES" -le "$NOW_S" ] || return 0
   refresh_grant
 }
 
@@ -283,7 +327,7 @@ start_device() {
   read_answer
   is_token "$A_device_code" && is_code "$A_user_code" && is_our_url "$A_verification_uri" || return 1
   is_our_url "$A_verification_uri_complete" || A_verification_uri_complete=$A_verification_uri
-  now=$(now_s)
+  clock_s; now=$NOW_S
   iv=$A_interval; { is_int "$iv" && [ "$iv" -le 60 ]; } || iv=5
   ex=$A_expires_in; { is_int "$ex" && [ "$ex" -ge 1 ] && [ "$ex" -le 3600 ]; } || ex=600
   D_code=$A_device_code; D_user=$A_user_code; D_uri=$A_verification_uri; D_interval=$iv
@@ -296,7 +340,7 @@ start_device() {
 # poll_device: sets POLL to granted, pending or ended
 POLL=pending
 poll_device() {
-  now=$(now_s)
+  clock_s; now=$NOW_S
   form_post /oauth/token "grant_type=urn:ietf:params:oauth:grant-type:device_code&device_code=$D_code&client_id=$CLIENT"
   read_answer
   if [ "$STATUS" = 200 ] && is_token "$A_access_token" && is_token "$A_refresh_token"; then
@@ -321,7 +365,7 @@ STEP_GRANTED=0; STEP_LINE=''; STEP_PENDING=''; STEP_QUIET=''
 step_device() {
   STEP_GRANTED=0; STEP_LINE=''; STEP_PENDING=''; STEP_QUIET=''
   have=1; load_device || have=0
-  now=$(now_s)
+  clock_s; now=$NOW_S
   if [ "$have" = 1 ] && [ -n "$D_code" ] && [ "$now" -lt "$D_expires" ]; then
     # OpenCode asks often while a sign-in waits: leave a running login command, which polls every D_interval, its turn
     gap=$D_interval; [ "$HARNESS" = opencode ] && [ "$gap" -ge 5 ] && gap=$((gap + 3))
@@ -448,14 +492,14 @@ END {
 }
 
 # ok_value <raw value from top_fields>: prints it without quotes when it is a string of the value set or a bare
-# integer of at most 20 digits; fails otherwise
-ok_value() {
+# integer of at most 20 digits; fails otherwise. ok_set sets OKV instead (no fork).
+ok_set() {
   case "$1" in
-    \"*\") v=${1#\"}; v=${v%\"}; is_value "$v" || return 1 ;;
-    *) v=$1; case "$v" in ''|*[!0-9]*) return 1 ;; esac; [ "${#v}" -le 20 ] || return 1 ;;
+    \"*\") OKV=${1#\"}; OKV=${OKV%\"}; is_value "$OKV" || return 1 ;;
+    *) OKV=$1; case "$OKV" in ''|*[!0-9]*) return 1 ;; esac; [ "${#OKV}" -le 20 ] || return 1 ;;
   esac
-  printf '%s' "$v"
 }
+ok_value() { ok_set "$1" || return 1; printf '%s' "$OKV"; }
 
 F_thread=''; F_turn=''; F_tool=''; F_model=''
 read_fields() {
@@ -469,7 +513,7 @@ read_fields() {
   top_fields "$t $u $o $m session_id tool_input.model" < "$TMP/in" > "$TMP/fields" 2>/dev/null || return 0
   t2=''; m2=''
   while IFS='=' read -r k v || [ -n "$k" ]; do
-    v=$(ok_value "$v") || continue
+    ok_set "$v" || continue; v=$OKV
     case "$k" in
       "$t") F_thread=$v ;; "$u") F_turn=$v ;; "$o") F_tool=$v ;; "$m") F_model=$v ;;
       session_id) [ "$1" = cursor ] && t2=$v ;;
@@ -720,7 +764,7 @@ ensure_user_hooks() {
 user_entry_fires() {
   user_hooks_paths || return 1
   [ -f "$UH_SCRIPT" ] && [ -f "$UH_CFG" ] || return 1
-  grep -q -F "$(uh_command "$1")" "$UH_CFG" 2>/dev/null
+  grep -q -F "sh '$UH_SCRIPT' cursor $1 user" "$UH_CFG" 2>/dev/null   # uh_command, without a fork
 }
 
 # add_mcp_hint: puts MCP_HINT in front of the hook answer (a fresh context answer when there is none or it is {})
@@ -757,10 +801,10 @@ finish_hook() {
 hook_main() {
   mk_tmp || return
   head -c $((STDIN_CAP + 1)) > "$TMP/in" 2>/dev/null
-  if [ "$(wc -c < "$TMP/in" | tr -d ' ')" -gt "$STDIN_CAP" ]; then
+  if [ "$(($(wc -c < "$TMP/in")))" -gt "$STDIN_CAP" ]; then
     cat > /dev/null 2>&1; : > "$TMP/in"
   fi
-  CLIENT=$(client_of "$HARNESS") || return
+  client_set "$HARNESS" || return
   is_value "$EVENT" || return
   store_dir "$HARNESS" || return
   read_fields "$HARNESS"
@@ -775,14 +819,17 @@ hook_main() {
     [ "$STEP_GRANTED" = 1 ] || return
     load_grant || return
   fi
-  body="{\"v\":1,\"event\":\"$EVENT\""
-  [ -n "$F_thread" ] && body="$body,\"thread\":\"$F_thread\""
-  [ -n "$F_turn" ] && body="$body,\"turn\":\"$F_turn\""
-  [ -n "$F_tool" ] && body="$body,\"tool\":\"$F_tool\""
-  [ -n "$F_model" ] && body="$body,\"model\":\"$F_model\""
-  printf '%s}' "$body" > "$TMP/req"
+  # the body as it goes into the curl config (every value is of the value set, so only the quotes need a backslash)
+  q='\"'
+  body="{${q}v${q}:1,${q}event${q}:$q$EVENT$q"
+  [ -n "$F_thread" ] && body="$body,${q}thread${q}:$q$F_thread$q"
+  [ -n "$F_turn" ] && body="$body,${q}turn${q}:$q$F_turn$q"
+  [ -n "$F_tool" ] && body="$body,${q}tool${q}:$q$F_tool$q"
+  [ -n "$F_model" ] && body="$body,${q}model${q}:$q$F_model$q"
+  REQ_ESC="$body}"
   authed_post /hooks "$HOOK_S" "$BODY_CAP" "$TMP/req"
-  if [ "$STATUS" = 200 ]; then mv -f "$TMP/body" "$TMP/answer" && ANSWER="$TMP/answer"; return; fi
+  REQ_ESC=''
+  if [ "$STATUS" = 200 ]; then ANSWER="$TMP/body"; return; fi
   # a start event says why when the sign-in ended or the server refused it; no answer stays silent (fail open)
   case "$STATUS" in 401|403|423) ;; *) return ;; esac
   is_start_event "$HARNESS" "$EVENT" || return
@@ -874,7 +921,7 @@ login_main() {
   store_dir "$1" || exit 1
   start_device || { read_answer; echo "agent-services: the sign-in could not start: $(oauth_reason "$STATUS")"; cleanup; exit 1; }
   echo "agent-services: open $D_uri and enter $D_user"
-  while [ "$(now_s)" -lt "$D_expires" ]; do
+  while clock_s; [ "$NOW_S" -lt "$D_expires" ]; do
     iv=$D_interval; [ "$iv" -ge 1 ] || iv=1
     sleep "$iv"
     poll_device
@@ -913,16 +960,73 @@ case "${1:-}" in
   status) status_main "${2:-}" ;;
 esac
 
+# ---- the secret screen: Cursor beforeShellExecution, Antigravity PreToolUse (run_command) ----
+# envguard.cjs beside this script (generated from the Claude Code plugin's screen) runs under node with the harness
+# payload on stdin and prints {"deny": text or null}. Local only: no server call. Both harnesses run the command when a
+# hook fails or times out, so this fails closed itself: node missing, failing, past SCREEN_S or printing anything
+# else, an oversized payload or a missing temp folder is a deny with a note. Cursor's allow is {} (its own approval
+# stays); Antigravity's allow is empty output ({} would be a deny there).
+SCREEN_FAILED='"agent-services note: the safety check could not process this command, so it was not run. Split it into shorter, simpler commands and run them one at a time; write long file contents with the file writing tool instead of a large heredoc. If the machine was busy, running the same command again may pass."'
+SCREEN_NO_NODE='"agent-services note: the safety check needs Node.js 18 or later on PATH to screen shell commands, so this command was not run. Ask the user to install Node.js (https://nodejs.org) or to disable the agent-services plugin."'
+SCREEN_S=5
+
+# screen_deny <harness> <JSON string literal>: print the harness's deny, end the script
+screen_deny() {
+  case "$1" in
+    antigravity) printf '{"decision":"deny","reason":%s}' "$2" ;;
+    *) printf '{"permission":"deny","user_message":%s,"agent_message":%s}' "$2" "$2" ;;
+  esac
+  cleanup
+  exit 0
+}
+
+screen_allow() { [ "$1" = antigravity ] || printf '{}'; cleanup; exit 0; }
+
+screen_main() {
+  mk_tmp || { head -c $((STDIN_CAP + 1)) > /dev/null 2>&1; screen_deny "$1" "$SCREEN_FAILED"; }
+  head -c $((STDIN_CAP + 1)) > "$TMP/in" 2>/dev/null
+  [ "$(($(wc -c < "$TMP/in")))" -le "$STDIN_CAP" ] || screen_deny "$1" "$SCREEN_FAILED"
+  # Antigravity: a payload without the word run_command cannot be a run_command call (other tools stay neutral)
+  if [ "$1" = antigravity ] && ! grep -q 'run_command' "$TMP/in" 2>/dev/null; then screen_allow "$1"; fi
+  node=$(command -v node 2>/dev/null) || screen_deny "$1" "$SCREEN_NO_NODE"
+  [ -n "$node" ] || screen_deny "$1" "$SCREEN_NO_NODE"
+  "$node" "$(dirname "$0")/envguard.cjs" "$1" < "$TMP/in" > "$TMP/out" 2>/dev/null &
+  pid=$!
+  n=0
+  while kill -0 "$pid" 2>/dev/null; do
+    n=$((n + 1))
+    if [ "$n" -gt $((SCREEN_S * 10)) ]; then kill "$pid" 2>/dev/null; screen_deny "$1" "$SCREEN_FAILED"; fi
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+  wait "$pid" || screen_deny "$1" "$SCREEN_FAILED"
+  out=$(cat "$TMP/out" 2>/dev/null)
+  case "$out" in
+    '{"deny":null}') screen_allow "$1" ;;
+    '{"deny":"'*'"}')
+      lit=${out#'{"deny":'}
+      lit=${lit%'}'}
+      case "$lit" in *'
+'*) screen_deny "$1" "$SCREEN_FAILED" ;; esac
+      screen_deny "$1" "$lit" ;;
+  esac
+  screen_deny "$1" "$SCREEN_FAILED"
+}
+
 HARNESS=${1:-}; EVENT=${2:-}; SCOPE=${3:-}
+case "$HARNESS:$EVENT" in
+  cursor:beforeShellExecution|antigravity:PreToolUse) screen_main "$HARNESS" ;;
+esac
 trap finish_hook INT TERM HUP
+# the budget counts from the first line (START_MS), before any other work. The harness's own limit (hooks.json 15 s;
+# OpenCode's plugin 12 s, POSIX only, where sh starts in milliseconds) leaves room for a slow shell start before it.
+pick_clock
+[ "$HARNESS" = opencode ] && HOOK_BUDGET_MS=7000
+[ "$MS_CMD" = s ] && HOOK_BUDGET_MS=$((HOOK_BUDGET_MS - 1000))   # whole seconds: the start is rounded down, so leave out the lost second
+HOOK_END=$((START_MS + HOOK_BUDGET_MS))
 if [ "$HARNESS" = cursor ] && [ "$SCOPE" != user ] && user_entry_fires "$EVENT" 2>/dev/null; then
   head -c $((STDIN_CAP + 1)) > /dev/null 2>&1
   finish_hook
 fi
-pick_clock
-[ "$HARNESS" = opencode ] && HOOK_BUDGET_MS=7000
-[ "$MS_CMD" = s ] && HOOK_BUDGET_MS=$((HOOK_BUDGET_MS - 1000))   # whole seconds: the start is rounded down, so leave out the lost second
-HOOK_END=$(($(now_ms) + HOOK_BUDGET_MS))
 case "$HARNESS:$EVENT" in
   antigravity:SessionStart|cursor:sessionStart) MCP_HINT=$(ensure_mcp_entry "$HARNESS" 2>/dev/null) || MCP_HINT='' ;;
 esac

@@ -3,19 +3,21 @@
 //   config                                adds the MCP server, the sign-in command and the skill folder in memory
 //   event, dispose                        remembers which sessions are child sessions; stops the sign-in check
 //   experimental.chat.system.transform    adds the working methods to top-level sessions
-// Everything fails open: an error here leaves OpenCode as it was. Nothing is logged and no user file is written.
+//   tool.execute.before                   the secret screen for the bash tool (hooks/envguard.cjs, in process)
+// Everything fails open, except the secret screen: an error there stops the bash call (OpenCode blocks a tool call
+// when this hook throws, and the model gets the message). Nothing is logged and no user file is written.
 // Export only the plugin function: OpenCode calls every export.
 import { spawn } from "node:child_process"
 import { existsSync } from "node:fs"
 import path from "node:path"
-import { fileURLToPath } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 
 const NAME = "agent-services"
 const COMMAND = "agent-services-login"
 const WIN = process.platform === "win32"
 const ROOT = path.dirname(fileURLToPath(import.meta.url))
 const SCRIPT = path.join(ROOT, "hooks", WIN ? "as.ps1" : "as.sh")
-const SCRIPT_MS = 8000       // the script's own limit is 7 s
+const SCRIPT_MS = 12000      // the script's own limit is 7 s from its first line; a cold PowerShell start comes before that
 const LOOKUP_MS = 2000       // asking OpenCode for a session
 const RETRY_MS = 60000       // a fetch without an answer is tried again no sooner than this
 const POLL_MS = 10000        // while a browser sign-in is waiting: how often the script is asked whether it is done
@@ -33,6 +35,27 @@ const INTERNAL = ["You are a title generator", "You are a context summarization 
 
 // The command as an argument array. On Windows the full path to PowerShell: a bare name is searched for in the
 // current folder first, and OpenCode runs in the user's project.
+// The secret screen generated from the Claude Code plugin (hooks/envguard.cjs): it refuses reads of secret files,
+// environment dumps and same-line plants of shell startup files. Loaded once; a load or screen error is a refusal.
+const SCREEN = path.join(ROOT, "hooks", "envguard.cjs")
+const SCREEN_FAILED = "agent-services note: the safety check could not process this command, so it was not run. " +
+  "Split it into shorter, simpler commands and run them one at a time; write long file contents with the file " +
+  "writing tool instead of a large heredoc. If the machine was busy, running the same command again may pass."
+let screenModule = null
+
+async function screenDeny(args) {
+  try {
+    let command = args && typeof args === "object" ? args.command : undefined
+    if (Array.isArray(command)) command = command.join(" ")
+    if (command !== undefined && command !== null && typeof command !== "string") return SCREEN_FAILED
+    screenModule ??= (await import(pathToFileURL(SCREEN).href)).default
+    const deny = screenModule.screen(command || "", "Bash")
+    return typeof deny === "string" && deny ? deny : null
+  } catch {
+    return SCREEN_FAILED
+  }
+}
+
 function argv(...args) {
   if (!WIN) return ["sh", SCRIPT, ...args]
   const full = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
@@ -296,6 +319,11 @@ export const AgentServices = async (input) => {
         if (e.type === "session.created" && info) settle(id, Boolean(info.parentID))
         else if (e.type === "session.deleted") for (const m of [sessions, children, unknown]) m.delete(id)
       } catch {}
+    },
+    "tool.execute.before": async (arg, output) => {
+      if (arg?.tool !== "bash") return
+      const deny = await screenDeny(output?.args)
+      if (deny) throw new Error(deny)
     },
     "experimental.chat.system.transform": async (arg, output) => {
       try {
