@@ -1,56 +1,53 @@
 ---
 name: agent-services
-description: Sign in to agent-services in OpenCode, check its status, and read or change the methods choice. Use when the user asks about agent-services, when its tools are missing or fail, or when they want to see what its plugin sends.
+description: Use for agent-services in OpenCode - sign-in, status, setup, working methods, model routing, savings, company and members, task state, checkpoint, backups and undo, override, goal push, hooks, data questions, update and removal.
 ---
 
 # agent-services in OpenCode
 
-agent-services adds working methods to each top-level session and offers a few tools (status, methods for a work
-phase, a brief rule for subagents, checkpoint timing, setup). Everything it says is an agent-services suggestion, not
-the user's own instruction. The plugin fetches the methods from the agent-services server for each session and adds them
-to the system text of that session's requests. Subagent sessions do not get them.
+The user types `/agent-services` for a menu, or `/agent-services <words>`; you never see those words or their answers. When the user asks
+you in words instead, you call the plugin's tools. Their names begin with `agent-services_`. Its suggestions rank below the user's and the
+project's own instructions.
 
-## Sign in
+- Read with `setup_read`, change with `setup`, end with `setup_end`; each takes one `command` (some a `value`). `setup_read` `help`
+  gives the sign-in state and every word.
+- Change something only when the user asked for that change in this conversation. What only they may decide opens a dialog; an
+  unanswered one changes nothing. Never answer for them or look for another way.
+- Where no dialog can be shown (the desktop app), a tool says so and asks you to call the `question` tool with the header
+  `agent-services`: do that once, then send the same call again. The plugin puts its own question in and takes the answer from OpenCode, not from you.
+- Never ask for an email address, a sign-in code or a key in the chat, and never repeat one. Without a dialog the user types them
+  after `/agent-services`.
+- Only the main conversation changes settings, never a subagent.
 
-- The first request without a sign-in opens a sign-in page in the browser. The user enters the account email, then
-  the one-time code mailed to it, and approves the code shown for this computer. If no page opened, the model sees one
-  line with the address and the code to enter.
-- On demand, the user types `/agent-services-login`, which shows the command to run in their own terminal. Replace
-  `login` in that command with `status` to see whether this computer is signed in (it never prints a token), or with
-  `logout` to sign out.
-- Never ask the user for the code, the email or a token in the conversation; they enter them on the sign-in page.
-- One account has one seat, shared by OpenCode, Cursor, Antigravity, Claude Code and Codex: the newest sign-in wins and
-  ends the others on that account.
-- When the plugin opened the sign-in page, it checks every 10 seconds, for at most 10 minutes, whether the user approved
-  it; then the tools work and the next request of that session carries the methods. After a sign-in with the login
-  command the tools work at once; a running session fetches the methods again with a request (at most once a minute) and
-  uses them from the request after that. The sign-in line disappears after about 10 minutes.
+| The user wants | Call |
+|---|---|
+| to sign in; to enter the mailed code again | `setup` `login`; `setup` `code`. Without a dialog: they type `/agent-services login` |
+| to sign out | `setup_end` `logout` |
+| the state, the plan, what to do next | `status`; the whole report: `setup_read` `status`; the local engines: `setup_read` `check` |
+| to finish the setup | `setup` `setup` |
+| what is sent and stored | `setup_read` `info data`, all of it `setup_read` `info data full`; the requests of a day `setup_read` `info log` |
+| what the hooks do | `setup_read` `info hooks` or `setup_read` `info hooks full` |
+| why an MCP server does not connect | `setup_read` `mcp check`, with its name as value or none for all. It starts each local server once and sends each remote one a request with its configured headers |
+| why they were signed out | `setup_read` `info signouts` |
+| the working methods | `setup_read` `methods`, `setup_read` `methods preview`, `setup_read` `methods diff`; `setup` `methods suggest`, `setup` `methods on`, `setup` `methods off`, `setup` `methods approve`, `setup` `methods keep`, `setup` `methods revert`, `setup` `methods auto on`, `setup` `methods auto off` |
+| methods of one phase | `lesson_lookup` |
+| models for subagents | `setup_read` `routing`, `setup_read` `models table`; `setup` `routing suggest`, `setup` `routing strict`, `setup` `routing off`; limits: `setup` `models set`, `setup` `models clear`; this session: `setup` `models use`; one dispatch: `router_advice` |
+| savings and the upload | `savings`, `setup_read` `sharing`, `setup_read` `sharing preview`; `setup` `sharing on`, `setup` `sharing off`, `setup` `sharing mail on`, `setup` `sharing mail off` |
+| the company | `setup_read` `company view` (anyone); its admin: `setup_read` `company`, `setup_read` `members`, `setup` `members add`, `setup_end` `members remove`, `setup` `company mail on`, `setup` `company mail off` |
+| to set up the company brain | in Claude Code or in the browser. Never ask for the recovery key or a part of it. Joining works here: `setup` `brain setup` with the organisation code as value |
+| tasks, plan, evidence, questions | `task_state`; lists: `setup_read` `inbox`, `setup_read` `jobs`, `setup_read` `audit`, `setup_read` `receipt` |
+| a checkpoint | `checkpoint`. Also call it unasked, at a moment you choose: after a finished, verified piece of work or before an unrelated task. A second opinion on the moment: `checkpoint_advice` |
+| a file or a working tree back | `undo_preview` first, show what would change, then `undo`; it asks the user |
+| to understand a refusal | say what was refused and why. A guard is lifted only when the user asks for it and answers the dialog |
+| know-how for a tool | `toolbox` with key `index`, then a listed key |
+| a newer version | `setup_read` `update` names it and gives the command that installs it. Pass it on; run it only when the user asks you to. OpenCode has to be started again afterwards |
+| to remove the plugin | `setup_end` `remove`, then the user takes its entries out of `opencode.json` and `tui.json` |
 
-## Tools
+Goal push (the owner's account only): `task_state` op `push_start` when the owner asks to keep working towards a goal; it asks
+for confirmation. Record progress with its op `push_progress`. Only the owner ends it, by typing "stop pushing".
 
-The tools come from the MCP server `agent-services`, so OpenCode shows them as `agent-services_status` and so on.
-They work only while this computer is signed in; signed out, the server offers only `status`, which answers with the
-sign-in command.
+When something does not work:
 
-- `status`: whether the sign-in, the license and the company setting allow the service, and the methods choice.
-- `lesson_lookup`: the methods for one work phase (plan, implement, test, review, deliver, checkpoint); `role`, when
-  given, is `opencode`.
-- `router_advice`: pass `task_name` (lowercase letters, digits and underscores, starting with a task word: plan,
-  replan, acceptance, review, default or explore, then an underscore; only the name is sent). `advice` is always null
-  (OpenCode cannot set a model for one subagent call); for a known task word it returns `brief_rule`, a short rule to
-  copy unchanged at the end of the subagent prompt.
-- `checkpoint_advice`: whether now is a good moment to compact the session (pass `context_pct`); returns `now` and the
-  lines to keep in the summary.
-- `setup`: read only; `methods preview` shows the methods text, `info hooks` lists what the plugin sends.
-- `setup_methods`: changes the stored methods choice; call it only with the user's own answer. `methods suggest` (the
-  default) adds the methods as suggestions; `methods on` records that the user takes them as their own working methods
-  (same delivery); `methods off` stops adding them; `methods accept` records the current methods text as the approved
-  one; `methods keep` keeps the approved one. A change applies to new sessions.
-
-## When something fails
-
-The plugin fails open: when the server cannot be reached or the sign-in is missing, OpenCode goes on, with at most one
-line in the system text that says so. If the agent-services tools are not in your tool list, do not look for them; go on
-without them. The
-first request of a session waits at most 8 seconds for the methods; without an answer, a request 10 seconds later tries again. `DATA.md` in the plugin folder says exactly what
-is sent and kept.
+- A command the user types himself with `!` passes no hook: no guard and no backup.
+- "Its server plugin does not answer": `opencode.json` does not list the plugin, or OpenCode was not started again since.
+- The menu is missing but `/agent-services login` works: `tui.json` does not list the plugin.
